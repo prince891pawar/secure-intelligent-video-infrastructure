@@ -1,7 +1,7 @@
 import type { MediaAssetStorage } from "@siv/shared";
 import {
   AIProviderUnavailableError,
-  OpenAiVideoIntelligenceProvider,
+  createHybridVideoIntelligenceProvider,
   type VideoIntelligenceProvider,
   buildTranscriptChunks,
   createWebVtt,
@@ -23,12 +23,19 @@ export interface IntelligenceJobData {
 export interface IntelligenceProcessorConfig {
   ffmpegPath: string;
   ffprobePath: string;
+  mediaTimeoutMs: number;
   temporaryRoot: string;
   maxAudioBytes: number;
-  timeoutMs: number;
-  apiKey?: string;
+  transcriptionApiKey?: string;
+  transcriptionModel: string;
+  transcriptionTimeoutMs: number;
+  textApiKey?: string;
   textModel: string;
+  textTimeoutMs: number;
+  embeddingApiKey?: string;
   embeddingModel: string;
+  embeddingDimensions: number;
+  embeddingTimeoutMs: number;
 }
 
 export function createIntelligenceProcessor(
@@ -36,16 +43,32 @@ export function createIntelligenceProcessor(
   config: IntelligenceProcessorConfig,
   configuredProvider?: VideoIntelligenceProvider
 ) {
-  const provider = configuredProvider ?? new OpenAiVideoIntelligenceProvider(
-    config.apiKey,
-    config.timeoutMs,
-    config.textModel,
-    config.embeddingModel
-  );
+  const provider = configuredProvider ?? createHybridVideoIntelligenceProvider({
+    transcription: {
+      ...(config.transcriptionApiKey ? { apiKey: config.transcriptionApiKey } : {}),
+      model: config.transcriptionModel,
+      timeoutMs: config.transcriptionTimeoutMs
+    },
+    text: {
+      ...(config.textApiKey ? { apiKey: config.textApiKey } : {}),
+      model: config.textModel,
+      timeoutMs: config.textTimeoutMs
+    },
+    embeddings: {
+      ...(config.embeddingApiKey ? { apiKey: config.embeddingApiKey } : {}),
+      model: config.embeddingModel,
+      dimensions: config.embeddingDimensions,
+      timeoutMs: config.embeddingTimeoutMs
+    }
+  });
   return async (job: Job<IntelligenceJobData>): Promise<void> => {
     const { videoId, retryCount } = job.data;
     if (!mongoose.Types.ObjectId.isValid(videoId) || !Number.isInteger(retryCount) || retryCount < 0) {
       throw new Error("Intelligence job data is invalid");
+    }
+    if (job.name === "reembed-transcript") {
+      await reembedTranscript(videoId, provider, config.embeddingDimensions);
+      return;
     }
 
     let workingDirectory: string | undefined;
@@ -85,7 +108,7 @@ export function createIntelligenceProcessor(
       await storage.downloadObject(video.originalAssetStorageKey, sourcePath);
       const audioProbe = await runMediaCommand(config.ffprobePath, [
         "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "json", sourcePath
-      ], config.timeoutMs, 64 * 1024);
+      ], config.mediaTimeoutMs, 64 * 1024);
       const audioMetadata = JSON.parse(audioProbe.stdout) as { streams?: Array<{ codec_type?: string }> };
       if (!audioMetadata.streams?.some((stream) => stream.codec_type === "audio")) {
         throw new Error("Uploaded video contains no audio track to transcribe");
@@ -96,7 +119,7 @@ export function createIntelligenceProcessor(
         "-hide_banner", "-nostdin", "-v", "error", "-i", sourcePath,
         "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
         "-fs", String(config.maxAudioBytes + 1), audioPath
-      ], config.timeoutMs, 64 * 1024);
+      ], config.mediaTimeoutMs, 64 * 1024);
       const audioSize = (await stat(audioPath)).size;
       if (!audioSize || audioSize > config.maxAudioBytes) {
         throw new Error("Extracted audio exceeds the configured transcription provider limit");
@@ -115,14 +138,24 @@ export function createIntelligenceProcessor(
       const chunks = buildTranscriptChunks(segments);
       if (chunks.length > 250) throw new Error("Transcript creates too many searchable chunks for the configured storage limit");
       const generated = await provider.extractChaptersAndTopics(segments, duration);
-      for (let start = 0; start < chunks.length; start += 100) {
-        const batch = chunks.slice(start, start + 100);
-        const vectors = await provider.embed(batch.map((chunk) => chunk.text));
-        batch.forEach((chunk, index) => {
-          const vector = vectors[index];
-          if (!vector) throw new Error("Embedding provider returned an incomplete batch");
-          chunk.embedding = vector;
-        });
+      let embeddingsComplete = provider.embeddingsAvailable;
+      if (embeddingsComplete) {
+        try {
+          for (let start = 0; start < chunks.length; start += 100) {
+            const batch = chunks.slice(start, start + 100);
+            const vectors = await provider.embed(batch.map((chunk) => chunk.text));
+            batch.forEach((chunk, index) => {
+              const vector = vectors[index];
+              if (!vector || vector.length !== config.embeddingDimensions) {
+                throw new Error("Embedding provider returned a vector with inconsistent dimensions");
+              }
+              chunk.embedding = vector;
+            });
+          }
+        } catch {
+          embeddingsComplete = false;
+          chunks.forEach((chunk) => { delete chunk.embedding; });
+        }
       }
       const webVtt = createWebVtt(segments);
       validateWebVtt(webVtt);
@@ -141,7 +174,7 @@ export function createIntelligenceProcessor(
           language,
           provider: provider.provider,
           model: provider.transcriptionModel,
-          embeddingModel: provider.embeddingModel,
+          embeddingModel: embeddingsComplete ? provider.embeddingModel : `pending:${provider.embeddingModel}`,
           segments,
           chunks,
           chapters: generated.chapters,
@@ -217,6 +250,39 @@ export function createIntelligenceProcessor(
   };
 }
 
+async function reembedTranscript(
+  videoId: string,
+  provider: VideoIntelligenceProvider,
+  embeddingDimensions: number
+): Promise<void> {
+  if (!provider.embeddingsAvailable) return;
+  const transcript = await WorkerTranscript.findOne({ videoId }).select("+chunks.embedding").exec();
+  if (!transcript) return;
+  const chunks = transcript.chunks;
+  const updatedChunks: Array<{ startSeconds: number; endSeconds: number; text: string; embedding?: number[] }> = [];
+  for (let start = 0; start < chunks.length; start += 100) {
+    const batch = chunks.slice(start, start + 100);
+    const vectors = await provider.embed(batch.map((chunk) => chunk.text));
+    batch.forEach((chunk, index) => {
+      const embedding = vectors[index];
+      if (!embedding || embedding.length !== embeddingDimensions) {
+        throw new Error("Embedding provider returned a vector with inconsistent dimensions");
+      }
+      updatedChunks.push({
+        startSeconds: chunk.startSeconds,
+        endSeconds: chunk.endSeconds,
+        text: chunk.text,
+        embedding
+      });
+    });
+  }
+  await WorkerTranscript.findOneAndUpdate(
+    { videoId },
+    { $set: { chunks: updatedChunks, embeddingModel: provider.embeddingModel } },
+    { new: true, runValidators: true }
+  ).exec();
+}
+
 export async function reconcileQueuedIntelligence(
   queue: { add(name: string, data: IntelligenceJobData, options: {
     jobId: string;
@@ -256,6 +322,34 @@ export async function reconcileQueuedIntelligence(
     });
   }
   return videos.length;
+}
+
+export async function reconcileStaleTranscriptEmbeddings(
+  queue: { add(name: string, data: IntelligenceJobData, options: {
+    jobId: string;
+    attempts: number;
+    backoff: { type: "exponential"; delay: number };
+    removeOnComplete: number;
+    removeOnFail: number;
+  }): Promise<unknown> },
+  provider: Pick<VideoIntelligenceProvider, "embeddingsAvailable" | "embeddingModel">,
+  limit = 100
+): Promise<number> {
+  if (!provider.embeddingsAvailable) return 0;
+  const staleTranscripts = await WorkerTranscript.find({
+    embeddingModel: { $ne: provider.embeddingModel }
+  }).select("videoId").limit(limit).lean().exec();
+  for (const transcript of staleTranscripts) {
+    const videoId = transcript.videoId.toString();
+    await queue.add("reembed-transcript", { videoId, retryCount: 0 }, {
+      jobId: `${videoId}-reembed-${provider.embeddingModel.replace(/[^a-zA-Z0-9-]/g, "-")}`,
+      attempts: 3,
+      backoff: { type: "exponential", delay: 5000 },
+      removeOnComplete: 100,
+      removeOnFail: 1000
+    });
+  }
+  return staleTranscripts.length;
 }
 
 function normalizeLanguage(value: string): string {

@@ -71,10 +71,10 @@ The current implementation includes web, API, worker and shared packages with au
 - **Resource abuse:** media processing applies file/duration/output/time/thread/concurrency limits; operators must size temporary storage and worker CPU/memory for their workload.
 - **Device identity:** device fingerprints are imperfect signals. Concurrent-session and behavioral rules must be configurable and explainable, never treated as proof of piracy.
 - **AI correctness and cost:** providers remain optional and server-configured. Missing credentials yield an explicit unavailable state; transcript-grounded answers cite evidence and abstain when evidence is insufficient. Real provider calls require credentials and can incur charges.
-- **AI data flow:** configured runs send extracted audio and transcript passages server-to-server to OpenAI for transcription, chapter/topic extraction, embeddings and Q&A. Review provider retention and privacy terms before production use.
+- **AI data flow:** configured runs send extracted audio and transcript passages server-to-server to Groq for transcription, chapter/topic extraction and Q&A, and to Google Gemini for embeddings. Review provider retention and privacy terms before production use.
 - **Search storage:** embeddings are ordinary MongoDB arrays and exact cosine similarity is computed over a bounded corpus (up to 50 owner videos and 200 chunks per video). No vector index is assumed. The UI labels actual vector mode and keyword fallback distinctly; the bounded scan is not intended for large corpora.
 - **Transcription limits:** audio is compressed and capped at `AI_MAX_AUDIO_BYTES` (24 MiB default, 25 MiB maximum); longer audio may fail with a visible retryable error.
-- **AI verification:** provider and worker tests use mocked responses. Real OpenAI calls, MongoDB/Redis job execution and FFmpeg transcription have not been verified.
+- **AI verification:** provider and worker tests use mocked responses. Real Groq/Gemini calls, MongoDB/Redis job execution and FFmpeg transcription have not been verified.
 - **Local vs production:** Compose MongoDB/Redis and future local media storage support development only. Production requires private object storage, secrets management, TLS, backups and monitored worker capacity.
 
 ## Prerequisites
@@ -123,18 +123,18 @@ The API liveness endpoint is `http://127.0.0.1:4000/health`; readiness is `http:
 
 ### Optional video intelligence
 
-The only configured provider is OpenAI: transcription uses `whisper-1`, chapter/topic extraction and transcript-grounded Q&A use the chat-completions API, and embeddings use the embeddings API. There is no provider selector or local/offline provider. The default models are `gpt-4o-mini` and `text-embedding-3-small`.
+Transcription uses Groq's OpenAI-compatible audio API (`whisper-large-v3-turbo`) and preserves verbose JSON segment timestamps. Chapter/topic extraction and transcript-grounded Q&A use Groq chat completions (`openai/gpt-oss-20b`). Gemini (`gemini-embedding-001`) creates 1536-dimensional embeddings for cosine-similarity search. Model names, dimensions, and per-provider request timeouts are configurable. The API keys are read only by backend services and are never sent to the browser.
 
 To enable it for local development:
 
-1. Copy `.env.example` to `.env` if you have not already, then set `AI_OPENAI_API_KEY` in `.env` to your own OpenAI API key. Keep it server-side; never put it in a `VITE_*` variable or commit `.env`.
-2. Keep `AI_TEXT_MODEL=gpt-4o-mini`, `AI_EMBEDDING_MODEL=text-embedding-3-small`, `AI_MAX_AUDIO_BYTES=25165824` (24 MiB), `AI_TIMEOUT_MS=120000`, and `AI_PROCESSING_CONCURRENCY=1` for the low-cost, bounded local setup. Transcription and other API usage can incur provider charges; use a short test video.
-3. Restart both `npm run dev:api` and `npm run dev:worker` so they load the key. Upload a new video with clear speech (an existing video processed while AI was disabled stays `unavailable`; upload it again after configuring AI).
+1. Copy `.env.example` to `.env`, then set `GROQ_API_KEY` and `GEMINI_API_KEY` to your provider keys. Keep them backend-only; never put them in a `VITE_*` variable or commit `.env`.
+2. The defaults are `AI_TRANSCRIPTION_MODEL=whisper-large-v3-turbo`, `AI_TEXT_MODEL=openai/gpt-oss-20b`, `AI_EMBEDDING_MODEL=gemini-embedding-001`, `AI_EMBEDDING_DIMENSIONS=1536`, provider timeouts of 120000/120000/60000 ms, `AI_MAX_AUDIO_BYTES=25165824` (24 MiB) and `AI_PROCESSING_CONCURRENCY=1`. Transcription and other API usage can incur provider charges; start with a short test video.
+3. Restart both `npm run dev:api` and `npm run dev:worker` so they load the keys. Upload a new video with clear speech (an existing video processed while AI was disabled stays `unavailable`; upload it again after configuring Groq).
 4. Wait for normal video processing, then for **Transcription** and **Chapters and topics** to report `ready`. Check the timed transcript and chapters in the AI panel, and enable the generated subtitle track in the playback controls.
 5. Search for a distinctive phrase spoken in the clip. With a configured, working embeddings API, the UI should report `embedding similarity` (vector mode) and show the matching excerpt/time. Ask a question answered by the clip and verify the cited timestamp/quote; then ask something absent and verify the response abstains.
-6. If a step fails, inspect the displayed job error and API/worker logs without printing environment values. Confirm the provider account has API access and billing enabled; mock-based unit tests do not establish that real provider requests work.
+6. If a step fails, inspect the displayed job error and API/worker logs without printing environment values. Confirm both provider accounts have API access and billing enabled; mock-based unit tests do not establish that real provider requests work.
 
-The worker-only limits `AI_MAX_AUDIO_BYTES` (24 MiB default, 25 MiB maximum) and `AI_PROCESSING_CONCURRENCY` bound audio submission and concurrent intelligence jobs. `AI_TIMEOUT_MS` is read by both API and worker. Leave the key empty to disable AI: processing reports `unavailable`, Q&A is unavailable, and transcript search uses keyword mode. AI is transcript-only; it does not watch or visually interpret video. A real OpenAI-backed upload and the checks above are required before claiming end-to-end AI functionality works.
+The worker-only limits `AI_MAX_AUDIO_BYTES` (24 MiB default, 25 MiB maximum) and `AI_PROCESSING_CONCURRENCY` bound audio submission and concurrent intelligence jobs. `AI_TRANSCRIPTION_TIMEOUT_MS`, `AI_TEXT_TIMEOUT_MS` and `AI_EMBEDDING_TIMEOUT_MS` independently bound provider calls; BullMQ retries transient job failures with exponential backoff. If Gemini embeddings are unavailable, transcript processing and Q&A can use keyword matching, search reports keyword mode, and the worker schedules stale/missing embeddings for re-embedding when Gemini becomes available. A model or dimension change also schedules old transcript chunks for re-embedding; cosine similarity is used only when stored and query embedding model/dimension identifiers match. Leave `GROQ_API_KEY` empty to disable transcription, chapter extraction and Q&A. AI is transcript-only; it does not watch or visually interpret video. Do not claim real AI functionality until a real video has been transcribed and its chapters, subtitles, embeddings, search and Q&A have all been verified.
 
 ## Phase 2 authentication
 

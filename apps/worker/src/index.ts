@@ -6,9 +6,14 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import { z } from "zod";
+import { createHybridVideoIntelligenceProvider } from "@siv/shared";
 import { resolveMediaExecutablePaths } from "./media/ffmpeg.js";
 import { createVideoProcessor, enqueueProcessingJob, reconcileQueuedVideos, recoverStaleVideos } from "./media/video-processor.js";
-import { createIntelligenceProcessor, reconcileQueuedIntelligence } from "./media/intelligence-processor.js";
+import {
+  createIntelligenceProcessor,
+  reconcileQueuedIntelligence,
+  reconcileStaleTranscriptEmbeddings
+} from "./media/intelligence-processor.js";
 import { WorkerStorage } from "./storage/worker-storage.js";
 
 const workerRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,11 +38,16 @@ const env = z.object({
   PROCESSING_TEMP_ROOT: z.string().min(1).default("../../.processing-temp"),
   PROCESSING_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(1_000).max(300_000).default(10_000),
   PROCESSING_STALE_AFTER_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(28_800_000),
-  AI_OPENAI_API_KEY: z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional()),
-  AI_TEXT_MODEL: z.string().min(1).max(80).default("gpt-4o-mini"),
-  AI_EMBEDDING_MODEL: z.string().min(1).max(80).default("text-embedding-3-small"),
+  GROQ_API_KEY: z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional()),
+  GEMINI_API_KEY: z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional()),
+  AI_TRANSCRIPTION_MODEL: z.string().min(1).max(80).default("whisper-large-v3-turbo"),
+  AI_TEXT_MODEL: z.string().min(1).max(80).default("openai/gpt-oss-20b"),
+  AI_EMBEDDING_MODEL: z.string().min(1).max(80).default("gemini-embedding-001"),
+  AI_EMBEDDING_DIMENSIONS: z.coerce.number().int().min(1).max(3072).default(1536),
   AI_MAX_AUDIO_BYTES: z.coerce.number().int().min(1_000_000).max(25 * 1024 * 1024).default(24 * 1024 * 1024),
-  AI_TIMEOUT_MS: z.coerce.number().int().min(10_000).max(600_000).default(120_000),
+  AI_TRANSCRIPTION_TIMEOUT_MS: z.coerce.number().int().min(10_000).max(600_000).default(120_000),
+  AI_TEXT_TIMEOUT_MS: z.coerce.number().int().min(10_000).max(600_000).default(120_000),
+  AI_EMBEDDING_TIMEOUT_MS: z.coerce.number().int().min(10_000).max(600_000).default(60_000),
   AI_PROCESSING_CONCURRENCY: z.coerce.number().int().min(1).max(4).default(1),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info")
 }).superRefine((values, context) => {
@@ -48,11 +58,29 @@ const env = z.object({
 
 const mediaExecutables = resolveMediaExecutablePaths();
 const logger = pino({ level: env.LOG_LEVEL });
+const intelligenceProvider = createHybridVideoIntelligenceProvider({
+  transcription: {
+    ...(env.GROQ_API_KEY ? { apiKey: env.GROQ_API_KEY } : {}),
+    model: env.AI_TRANSCRIPTION_MODEL,
+    timeoutMs: env.AI_TRANSCRIPTION_TIMEOUT_MS
+  },
+  text: {
+    ...(env.GROQ_API_KEY ? { apiKey: env.GROQ_API_KEY } : {}),
+    model: env.AI_TEXT_MODEL,
+    timeoutMs: env.AI_TEXT_TIMEOUT_MS
+  },
+  embeddings: {
+    ...(env.GEMINI_API_KEY ? { apiKey: env.GEMINI_API_KEY } : {}),
+    model: env.AI_EMBEDDING_MODEL,
+    dimensions: env.AI_EMBEDDING_DIMENSIONS,
+    timeoutMs: env.AI_EMBEDDING_TIMEOUT_MS
+  }
+});
 const redactSensitiveText = (value: string): string => {
   let redacted = value
     .replace(/((?:mongodb(?:\+srv)?|rediss?|https?):\/\/)[^/\s@]+@/gi, "$1[REDACTED]@")
     .replace(/([?&](?:password|passwd|pwd|token|access_token|secret|api_key|apikey)=)[^&\s]+/gi, "$1[REDACTED]");
-  for (const secret of [env.AI_OPENAI_API_KEY].filter((value): value is string => Boolean(value))) {
+  for (const secret of [env.GROQ_API_KEY, env.GEMINI_API_KEY].filter((value): value is string => Boolean(value))) {
     redacted = redacted.split(secret).join("[REDACTED]");
   }
   return redacted;
@@ -121,7 +149,7 @@ async function start(): Promise<void> {
         threads: env.PROCESSING_THREADS,
         timeoutMs: env.PROCESSING_TIMEOUT_MS,
         resolutionHeights,
-        intelligenceEnabled: Boolean(env.AI_OPENAI_API_KEY)
+        intelligenceEnabled: Boolean(env.GROQ_API_KEY)
       }, logger),
       {
         connection,
@@ -145,17 +173,25 @@ async function start(): Promise<void> {
       "video-intelligence",
       createIntelligenceProcessor(storage, {
         ...mediaExecutables,
+        mediaTimeoutMs: env.PROCESSING_TIMEOUT_MS,
         temporaryRoot: resolve(workerRoot, env.PROCESSING_TEMP_ROOT),
         maxAudioBytes: env.AI_MAX_AUDIO_BYTES,
-        timeoutMs: env.AI_TIMEOUT_MS,
-        ...(env.AI_OPENAI_API_KEY ? { apiKey: env.AI_OPENAI_API_KEY } : {}),
+        transcriptionModel: env.AI_TRANSCRIPTION_MODEL,
+        transcriptionTimeoutMs: env.AI_TRANSCRIPTION_TIMEOUT_MS,
         textModel: env.AI_TEXT_MODEL,
-        embeddingModel: env.AI_EMBEDDING_MODEL
-      }),
+        textTimeoutMs: env.AI_TEXT_TIMEOUT_MS,
+        embeddingModel: env.AI_EMBEDDING_MODEL,
+        embeddingDimensions: env.AI_EMBEDDING_DIMENSIONS,
+        embeddingTimeoutMs: env.AI_EMBEDDING_TIMEOUT_MS
+      }, intelligenceProvider),
       {
         connection,
         concurrency: env.AI_PROCESSING_CONCURRENCY,
-        lockDuration: env.AI_TIMEOUT_MS * 3,
+        lockDuration: Math.max(
+          env.AI_TRANSCRIPTION_TIMEOUT_MS,
+          env.AI_TEXT_TIMEOUT_MS,
+          env.AI_EMBEDDING_TIMEOUT_MS
+        ) * 3,
         maxStalledCount: 2,
         stalledInterval: 30_000
       }
@@ -206,10 +242,13 @@ async function reconcileProcessingQueue(): Promise<void> {
 }
 
 async function reconcileIntelligenceQueue(): Promise<void> {
-  await reconcileQueuedIntelligence(
+  await Promise.all([
+    reconcileQueuedIntelligence(
     intelligenceQueue,
     new Date(Date.now() - env.PROCESSING_STALE_AFTER_MS)
-  );
+    ),
+    reconcileStaleTranscriptEmbeddings(intelligenceQueue, intelligenceProvider)
+  ]);
 }
 
 async function shutdown(signal: string): Promise<void> {

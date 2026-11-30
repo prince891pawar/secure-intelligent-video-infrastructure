@@ -92,18 +92,25 @@ describe("video intelligence worker (mocked storage, provider, MongoDB and media
           topics: [{ name: "Introduction", keywords: ["intro"], startSeconds: 0, endSeconds: 2 }]
         }) } }] });
       }
-      return providerResponse({ data: [{ index: 0, embedding: Array.from({ length: 8 }, (_, index) => index ? 0 : 1) }] });
+      return providerResponse({ embeddings: [{ values: Array.from({ length: 8 }, (_, index) => index ? 0 : 1) }] });
     }));
 
     await createIntelligenceProcessor(storage, {
       ffmpegPath: "ffmpeg",
       ffprobePath: "ffprobe",
+      mediaTimeoutMs: 1000,
       temporaryRoot: root,
       maxAudioBytes: 1024 * 1024,
-      timeoutMs: 1000,
-      apiKey: "test-key",
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small"
+      transcriptionApiKey: "test-groq-key",
+      transcriptionModel: "whisper-large-v3-turbo",
+      transcriptionTimeoutMs: 1000,
+      textApiKey: "test-groq-key",
+      textModel: "openai/gpt-oss-20b",
+      textTimeoutMs: 1000,
+      embeddingApiKey: "test-gemini-key",
+      embeddingModel: "gemini-embedding-001",
+      embeddingDimensions: 8,
+      embeddingTimeoutMs: 1000
     })({
       data: { videoId, retryCount: 0 },
       opts: { attempts: 3 },
@@ -115,7 +122,8 @@ describe("video intelligence worker (mocked storage, provider, MongoDB and media
     expect(WorkerTranscript.findOneAndUpdate).toHaveBeenCalledWith(
       { videoId },
       expect.objectContaining({ $set: expect.objectContaining({
-        segments: [{ startSeconds: 0, endSeconds: 2, text: "A verified spoken sentence." }]
+        segments: [{ startSeconds: 0, endSeconds: 2, text: "A verified spoken sentence." }],
+        embeddingModel: "gemini-embedding-001:8"
       }) }),
       expect.any(Object)
     );
@@ -150,12 +158,19 @@ describe("video intelligence worker (mocked storage, provider, MongoDB and media
     const processor = createIntelligenceProcessor(storage, {
       ffmpegPath: "ffmpeg",
       ffprobePath: "ffprobe",
+      mediaTimeoutMs: 1000,
       temporaryRoot: root,
       maxAudioBytes: 1024 * 1024,
-      timeoutMs: 1000,
-      apiKey: "test-key",
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small"
+      transcriptionApiKey: "test-groq-key",
+      transcriptionModel: "whisper-large-v3-turbo",
+      transcriptionTimeoutMs: 1000,
+      textApiKey: "test-groq-key",
+      textModel: "openai/gpt-oss-20b",
+      textTimeoutMs: 1000,
+      embeddingApiKey: "test-gemini-key",
+      embeddingModel: "gemini-embedding-001",
+      embeddingDimensions: 8,
+      embeddingTimeoutMs: 1000
     });
     await expect(processor({
       data: { videoId, retryCount: 0 },

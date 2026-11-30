@@ -43,10 +43,15 @@ const processingQueue = new BullMqProcessingQueue(mediaQueue);
 const videoIntelligence = new VideoIntelligenceService(
   new BullMqVideoIntelligenceQueue(intelligenceQueue),
   {
-    ...(config.AI_OPENAI_API_KEY ? { apiKey: config.AI_OPENAI_API_KEY } : {}),
+    ...(config.GROQ_API_KEY ? { transcriptionApiKey: config.GROQ_API_KEY, textApiKey: config.GROQ_API_KEY } : {}),
+    ...(config.GEMINI_API_KEY ? { embeddingApiKey: config.GEMINI_API_KEY } : {}),
+    transcriptionModel: config.AI_TRANSCRIPTION_MODEL,
+    transcriptionTimeoutMs: config.AI_TRANSCRIPTION_TIMEOUT_MS,
     textModel: config.AI_TEXT_MODEL,
+    textTimeoutMs: config.AI_TEXT_TIMEOUT_MS,
     embeddingModel: config.AI_EMBEDDING_MODEL,
-    timeoutMs: config.AI_TIMEOUT_MS
+    embeddingDimensions: config.AI_EMBEDDING_DIMENSIONS,
+    embeddingTimeoutMs: config.AI_EMBEDDING_TIMEOUT_MS
   }
 );
 const uploadService = new UploadService(

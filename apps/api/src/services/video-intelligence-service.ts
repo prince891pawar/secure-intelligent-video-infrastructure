@@ -1,4 +1,7 @@
-import { OpenAiVideoIntelligenceProvider, type VideoIntelligenceProvider } from "@siv/shared";
+import {
+  createHybridVideoIntelligenceProvider,
+  type VideoIntelligenceProvider
+} from "@siv/shared";
 import { Types } from "mongoose";
 import { ApiError } from "../errors/api-error.js";
 import { SecuritySignal } from "../models/security-signal.js";
@@ -10,28 +13,44 @@ export interface VideoIntelligenceQueue {
 }
 
 export interface VideoIntelligenceConfig {
-  apiKey?: string;
+  transcriptionApiKey?: string;
+  transcriptionModel: string;
+  transcriptionTimeoutMs: number;
+  textApiKey?: string;
   textModel: string;
+  textTimeoutMs: number;
+  embeddingApiKey?: string;
   embeddingModel: string;
-  timeoutMs: number;
+  embeddingDimensions: number;
+  embeddingTimeoutMs: number;
 }
 
 export class VideoIntelligenceService {
   private readonly provider: VideoIntelligenceProvider;
-  private readonly configured: boolean;
 
   constructor(
     private readonly queue: VideoIntelligenceQueue,
     config: VideoIntelligenceConfig,
     provider?: VideoIntelligenceProvider
   ) {
-    this.configured = Boolean(config.apiKey || provider);
-    this.provider = provider ?? new OpenAiVideoIntelligenceProvider(
-      config.apiKey,
-      config.timeoutMs,
-      config.textModel,
-      config.embeddingModel
-    );
+    this.provider = provider ?? createHybridVideoIntelligenceProvider({
+      transcription: {
+        ...(config.transcriptionApiKey ? { apiKey: config.transcriptionApiKey } : {}),
+        model: config.transcriptionModel,
+        timeoutMs: config.transcriptionTimeoutMs
+      },
+      text: {
+        ...(config.textApiKey ? { apiKey: config.textApiKey } : {}),
+        model: config.textModel,
+        timeoutMs: config.textTimeoutMs
+      },
+      embeddings: {
+        ...(config.embeddingApiKey ? { apiKey: config.embeddingApiKey } : {}),
+        model: config.embeddingModel,
+        dimensions: config.embeddingDimensions,
+        timeoutMs: config.embeddingTimeoutMs
+      }
+    });
   }
 
   async getStatus(ownerId: string, videoId: string) {
@@ -63,7 +82,7 @@ export class VideoIntelligenceService {
 
   async retry(ownerId: string, videoId: string) {
     await ownedVideo(ownerId, videoId, "uploadStatus processingStatus");
-    if (!this.configured) {
+    if (!this.provider.transcriptionAvailable) {
       throw new ApiError(503, "AI_PROVIDER_UNAVAILABLE", "Transcription retry is unavailable until an AI provider is configured");
     }
     const video = await Video.findOneAndUpdate(
@@ -115,19 +134,22 @@ export class VideoIntelligenceService {
       startSeconds: chunk.startSeconds,
       endSeconds: chunk.endSeconds,
       text: chunk.text,
-      embedding: chunk.embedding
+      embedding: chunk.embedding,
+      embeddingModel: transcript.embeddingModel
     })));
     if (chunks.length === 0) return { mode: "keyword" as const, results: [] };
 
     let mode: "vector" | "keyword" = "keyword";
     let queryVector: number[] | undefined;
-    if (this.providerConfigured()) {
+    if (this.provider.embeddingsAvailable) {
       try {
-        queryVector = (await this.provider.embed([query]))[0];
+        queryVector = (await this.provider.embed([query], "RETRIEVAL_QUERY"))[0];
       } catch {
-        throw new ApiError(503, "SEARCH_PROVIDER_UNAVAILABLE", "Search provider is temporarily unavailable");
+        queryVector = undefined;
       }
-      if (queryVector && chunks.length > 0 && chunks.every((chunk) => chunk.embedding?.length === queryVector!.length)) mode = "vector";
+      if (queryVector && chunks.length > 0 && chunks.every((chunk) =>
+        chunk.embeddingModel === this.provider.embeddingModel && chunk.embedding?.length === queryVector!.length
+      )) mode = "vector";
     }
     const terms = tokenize(query);
     const results = chunks.map((chunk) => ({
@@ -149,20 +171,25 @@ export class VideoIntelligenceService {
   async answer(ownerId: string, videoId: string, question: string) {
     const video = await ownedVideo(ownerId, videoId, "transcription");
     if (video.transcription?.status !== "ready") throw new ApiError(409, "TRANSCRIPT_NOT_READY", "Transcript is not ready");
-    if (!this.providerConfigured()) {
+    if (!this.provider.textAvailable) {
       throw new ApiError(503, "AI_PROVIDER_UNAVAILABLE", "Question answering is unavailable until an AI provider is configured");
     }
     const transcript = await Transcript.findOne({ videoId }).select("+chunks.embedding").slice("chunks", 1000).lean().exec();
     if (!transcript) throw new ApiError(409, "TRANSCRIPT_NOT_READY", "Transcript is not ready");
     const chunks = transcript.chunks;
     let queryVector: number[] | undefined;
-    try {
-      queryVector = (await this.provider.embed([question]))[0];
-    } catch {
-      throw new ApiError(503, "AI_PROVIDER_UNAVAILABLE", "Question-answer provider is temporarily unavailable");
+    if (this.provider.embeddingsAvailable) {
+      try {
+        queryVector = (await this.provider.embed([question], "RETRIEVAL_QUERY"))[0];
+      } catch {
+        queryVector = undefined;
+      }
     }
     const terms = tokenize(question);
-    const useVectors = chunks.length > 0 && chunks.every((chunk) => chunk.embedding?.length === queryVector?.length);
+    const useVectors = Boolean(queryVector)
+      && transcript.embeddingModel === this.provider.embeddingModel
+      && chunks.length > 0
+      && chunks.every((chunk) => chunk.embedding?.length === queryVector?.length);
     const evidence = chunks.map((chunk) => ({
       startSeconds: chunk.startSeconds,
       endSeconds: chunk.endSeconds,
@@ -206,10 +233,6 @@ export class VideoIntelligenceService {
       windowStart: since.toISOString(),
       signals
     };
-  }
-
-  private providerConfigured(): boolean {
-    return this.configured;
   }
 }
 

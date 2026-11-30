@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AIProviderUnavailableError,
-  OpenAiVideoIntelligenceProvider,
+  HybridVideoIntelligenceProvider,
   buildTranscriptChunks,
   createWebVtt,
   normalizeChapterTopics,
@@ -15,6 +15,20 @@ import { VideoIntelligenceService } from "./video-intelligence-service.js";
 
 const userId = new mongoose.Types.ObjectId().toString();
 const videoId = new mongoose.Types.ObjectId().toString();
+const providerConfig = {
+  transcription: { model: "whisper-large-v3-turbo", timeoutMs: 1000 },
+  text: { model: "openai/gpt-oss-20b", timeoutMs: 1000 },
+  embeddings: { model: "gemini-embedding-001", dimensions: 8, timeoutMs: 1000 }
+};
+const serviceConfig = {
+  transcriptionModel: "whisper-large-v3-turbo",
+  transcriptionTimeoutMs: 1000,
+  textModel: "openai/gpt-oss-20b",
+  textTimeoutMs: 1000,
+  embeddingModel: "gemini-embedding-001",
+  embeddingDimensions: 8,
+  embeddingTimeoutMs: 1000
+};
 
 function chain(value: unknown) {
   const query = {
@@ -70,7 +84,7 @@ describe("video intelligence helpers", () => {
   });
 
   it("reports missing provider configuration instead of inventing a transcript", async () => {
-    const provider = new OpenAiVideoIntelligenceProvider(undefined, 1000);
+    const provider = new HybridVideoIntelligenceProvider(providerConfig);
     await expect(provider.transcribe(new Uint8Array([1]), "audio.mp3")).rejects.toBeInstanceOf(AIProviderUnavailableError);
   });
 
@@ -79,7 +93,11 @@ describe("video intelligence helpers", () => {
       language: "en",
       segments: [{ start: "invalid", end: 0, text: "" }]
     }), { status: 200, headers: { "Content-Type": "application/json" } })));
-    const provider = new OpenAiVideoIntelligenceProvider("test-key", 1000);
+    const provider = new HybridVideoIntelligenceProvider({
+      transcription: { ...providerConfig.transcription, apiKey: "test-groq-key" },
+      text: { ...providerConfig.text, apiKey: "test-groq-key" },
+      embeddings: { ...providerConfig.embeddings, apiKey: "test-gemini-key" }
+    });
     await expect(provider.transcribe(new Uint8Array([1]), "audio.mp3"))
       .rejects.toThrow("invalid timed segments");
     vi.stubGlobal("fetch", vi.fn(async () => new Response("private response body", { status: 429 })));
@@ -87,7 +105,6 @@ describe("video intelligence helpers", () => {
   });
 
   it("validates and abstains when provider citations are not grounded in supplied transcript text", async () => {
-    const originalFetch = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
       choices: [{ message: { content: JSON.stringify({
         answer: "Unverified answer",
@@ -95,10 +112,35 @@ describe("video intelligence helpers", () => {
         insufficientEvidence: false
       }) } }]
     }), { status: 200, headers: { "Content-Type": "application/json" } })));
-    const provider = new OpenAiVideoIntelligenceProvider("test-key", 1000);
+    const provider = new HybridVideoIntelligenceProvider({
+      transcription: { ...providerConfig.transcription, apiKey: "test-groq-key" },
+      text: { ...providerConfig.text, apiKey: "test-groq-key" },
+      embeddings: { ...providerConfig.embeddings, apiKey: "test-gemini-key" }
+    });
     await expect(provider.answer("Question?", [{ startSeconds: 0, endSeconds: 3, text: "actual words" }]))
       .resolves.toMatchObject({ insufficientEvidence: true, citations: [] });
-    vi.stubGlobal("fetch", originalFetch);
+  });
+
+  it("uses Groq and Gemini endpoints with isolated credentials and fixed embedding dimensions", async () => {
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({
+        embeddings: [{ values: Array.from({ length: 8 }, (_, index) => index ? 0 : 1) }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const provider = new HybridVideoIntelligenceProvider({
+      transcription: { ...providerConfig.transcription, apiKey: "groq-secret" },
+      text: { ...providerConfig.text, apiKey: "groq-secret" },
+      embeddings: { ...providerConfig.embeddings, apiKey: "gemini-secret" }
+    });
+
+    await expect(provider.embed(["query"], "RETRIEVAL_QUERY")).resolves.toHaveLength(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toContain("generativelanguage.googleapis.com");
+    expect(new Headers(init?.headers).get("x-goog-api-key")).toBe("gemini-secret");
+    const body = JSON.parse(String(init?.body)) as { requests: Array<{ outputDimensionality: number; taskType: string }> };
+    expect(body.requests[0]).toMatchObject({ outputDimensionality: 8, taskType: "RETRIEVAL_QUERY" });
+    expect(String(url)).not.toContain("gemini-secret");
   });
 });
 
@@ -106,9 +148,7 @@ describe("video intelligence API service (mocked MongoDB)", () => {
   it("reports legacy videos without an AI job as explicitly unavailable", async () => {
     vi.spyOn(Video, "findOne").mockReturnValue(chain({}) as never);
     const service = new VideoIntelligenceService({ enqueue: async () => undefined }, {
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small",
-      timeoutMs: 1000
+      ...serviceConfig
     });
     await expect(service.getStatus(userId, videoId)).resolves.toMatchObject({
       transcription: { status: "unavailable", retryCount: 0 },
@@ -120,9 +160,7 @@ describe("video intelligence API service (mocked MongoDB)", () => {
   it("denies transcript access when the authenticated user does not own the video", async () => {
     vi.spyOn(Video, "findOne").mockReturnValue(chain(null) as never);
     const service = new VideoIntelligenceService({ enqueue: async () => undefined }, {
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small",
-      timeoutMs: 1000
+      ...serviceConfig
     });
     await expect(service.getTranscript(userId, videoId)).rejects.toMatchObject({ statusCode: 404 });
   });
@@ -135,9 +173,7 @@ describe("video intelligence API service (mocked MongoDB)", () => {
       chunks: [{ startSeconds: 12, endSeconds: 18, text: "Distributed systems reliability" }]
     }]) as never);
     const service = new VideoIntelligenceService({ enqueue: async () => undefined }, {
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small",
-      timeoutMs: 1000
+      ...serviceConfig
     });
     await expect(service.search(userId, "distributed reliability")).resolves.toMatchObject({
       mode: "keyword",
@@ -150,9 +186,7 @@ describe("video intelligence API service (mocked MongoDB)", () => {
   it("returns an explicit provider-unavailable error for Q&A without configured credentials", async () => {
     vi.spyOn(Video, "findOne").mockReturnValue(chain({ transcription: { status: "ready" } }) as never);
     const service = new VideoIntelligenceService({ enqueue: async () => undefined }, {
-      textModel: "gpt-4o-mini",
-      embeddingModel: "text-embedding-3-small",
-      timeoutMs: 1000
+      ...serviceConfig
     });
     await expect(service.answer(userId, videoId, "What happened?"))
       .rejects.toMatchObject({ statusCode: 503, code: "AI_PROVIDER_UNAVAILABLE" });
