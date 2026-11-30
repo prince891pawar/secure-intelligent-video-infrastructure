@@ -123,7 +123,18 @@ The API liveness endpoint is `http://127.0.0.1:4000/health`; readiness is `http:
 
 ### Optional video intelligence
 
-Set `AI_OPENAI_API_KEY` in server-side `.env` to enable Whisper transcription, chat-based chapter/topic extraction and Q&A, and `text-embedding-3-small` embeddings. `AI_TEXT_MODEL`, `AI_EMBEDDING_MODEL`, `AI_MAX_AUDIO_BYTES`, `AI_TIMEOUT_MS` and `AI_PROCESSING_CONCURRENCY` are configurable. Leave the key empty to disable AI: processing reports `unavailable`, and search uses truthful keyword mode. Never expose the key through a `VITE_*` setting. AI is transcript-only; it does not watch or visually interpret video.
+The only configured provider is OpenAI: transcription uses `whisper-1`, chapter/topic extraction and transcript-grounded Q&A use the chat-completions API, and embeddings use the embeddings API. There is no provider selector or local/offline provider. The default models are `gpt-4o-mini` and `text-embedding-3-small`.
+
+To enable it for local development:
+
+1. Copy `.env.example` to `.env` if you have not already, then set `AI_OPENAI_API_KEY` in `.env` to your own OpenAI API key. Keep it server-side; never put it in a `VITE_*` variable or commit `.env`.
+2. Keep `AI_TEXT_MODEL=gpt-4o-mini`, `AI_EMBEDDING_MODEL=text-embedding-3-small`, `AI_MAX_AUDIO_BYTES=25165824` (24 MiB), `AI_TIMEOUT_MS=120000`, and `AI_PROCESSING_CONCURRENCY=1` for the low-cost, bounded local setup. Transcription and other API usage can incur provider charges; use a short test video.
+3. Restart both `npm run dev:api` and `npm run dev:worker` so they load the key. Upload a new video with clear speech (an existing video processed while AI was disabled stays `unavailable`; upload it again after configuring AI).
+4. Wait for normal video processing, then for **Transcription** and **Chapters and topics** to report `ready`. Check the timed transcript and chapters in the AI panel, and enable the generated subtitle track in the playback controls.
+5. Search for a distinctive phrase spoken in the clip. With a configured, working embeddings API, the UI should report `embedding similarity` (vector mode) and show the matching excerpt/time. Ask a question answered by the clip and verify the cited timestamp/quote; then ask something absent and verify the response abstains.
+6. If a step fails, inspect the displayed job error and API/worker logs without printing environment values. Confirm the provider account has API access and billing enabled; mock-based unit tests do not establish that real provider requests work.
+
+The worker-only limits `AI_MAX_AUDIO_BYTES` (24 MiB default, 25 MiB maximum) and `AI_PROCESSING_CONCURRENCY` bound audio submission and concurrent intelligence jobs. `AI_TIMEOUT_MS` is read by both API and worker. Leave the key empty to disable AI: processing reports `unavailable`, Q&A is unavailable, and transcript search uses keyword mode. AI is transcript-only; it does not watch or visually interpret video. A real OpenAI-backed upload and the checks above are required before claiming end-to-end AI functionality works.
 
 ## Phase 2 authentication
 
